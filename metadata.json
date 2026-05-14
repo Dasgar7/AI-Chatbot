@@ -1,0 +1,6 @@
+{
+  "name": "Armenian-English AI Assistant",
+  "description": "A full-stack AI assistant with multi-modal capabilities including voice, image generation, and chat, supporting Armenian and English.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["AI Chat", "Voice Input", "Image Generation"]
+}

@@ -1,139 +1,132 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Send, Bot, User, Sparkles, Loader2, Trash2, Image as ImageIcon, MessageSquare, Volume2, Square, Mic, Phone, PhoneOff } from 'lucide-react';
+import { GoogleGenAI, Modality } from "@google/genai";
 
 // Use the API key provided by the environment
 const apiKey = process.env.GEMINI_API_KEY || ""; 
 
+// Utility to create AI instance lazily to ensure it uses the latest key if needed
+const getAI = () => new GoogleGenAI({ apiKey });
+
 // Utility to handle API calls with exponential backoff
-async function generateGeminiResponse(chatHistory, systemPrompt = "You are a helpful AI assistant. You fluently speak Armenian (հայերեն) and English. Always respond in the language the user speaks to you. CRITICAL INSTRUCTION: Keep your responses concise (1-2 sentences maximum). Speak clearly as if you are in a real-time voice call.") {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${apiKey}`;
+async function generateGeminiResponse(chatHistory: any[], systemPrompt = "You are a helpful AI assistant. You fluently speak Armenian (հայերեն) and English. Always respond in the language the user speaks to you. CRITICAL INSTRUCTION: Keep your responses concise (1-2 sentences maximum). Speak clearly as if you are in a real-time voice call.") {
+    const ai = getAI();
+    let delay = 1000;
+    let lastError = null;
 
     const contents = chatHistory.map(msg => ({
         role: msg.role === 'bot' ? 'model' : 'user',
         parts: [{ text: msg.text }]
     }));
 
-    const payload = {
-        contents,
-        systemInstruction: { parts: [{ text: systemPrompt }] },
-        generationConfig: { maxOutputTokens: 400 } 
-    };
-
-    let delay = 1000;
-    let lastError = null;
-
     for (let attempt = 1; attempt <= 5; attempt++) {
         try {
-            const response = await fetch(url, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(payload)
+            const response = await ai.models.generateContent({
+                model: "gemini-3-flash-preview",
+                contents,
+                config: {
+                    systemInstruction: systemPrompt,
+                    maxOutputTokens: 400
+                }
             });
 
-            if (!response.ok) throw new Error(`API Error: ${response.status}`);
-
-            const data = await response.json();
-            const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
-
+            const text = response.text;
             if (!text) throw new Error("Invalid response format from API");
-
             return text;
-        } catch (error) {
+        } catch (error: any) {
             lastError = error;
+            if (error.message?.includes('429')) break; // Stop retrying on quota error
             if (attempt < 5) {
                 await new Promise(resolve => setTimeout(resolve, delay));
                 delay *= 2;
             }
         }
     }
+    
+    if (lastError?.message?.includes('429')) {
+        throw new Error("Quota exceeded (429). If you are using the free tier, consider upgrading or selecting a billing-enabled key in your Vercel/Cloud settings.");
+    }
+    
     throw lastError || new Error("Failed to generate response after multiple attempts.");
 }
 
 // Utility to handle Image API calls
 async function generateImageResponse(promptText: string) {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent?key=${apiKey}`;
-    const payload = {
-        contents: [
-            {
-                parts: [
-                    {
-                        text: promptText
-                    }
-                ]
-            }
-        ],
-        generationConfig: {
-            responseModalities: ["IMAGE"]
-        }
-    };
-
+    const ai = getAI();
     let delay = 1000;
     let lastError = null;
 
     for (let attempt = 1; attempt <= 5; attempt++) {
         try {
-            const response = await fetch(url, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(payload)
+            const response = await ai.models.generateContent({
+                model: "gemini-2.5-flash-image",
+                contents: [{ parts: [{ text: promptText }] }],
+                config: {
+                    imageConfig: {
+                        aspectRatio: "1:1"
+                    }
+                }
             });
-
-            if (!response.ok) {
-                const errorData = await response.json().catch(() => ({}));
-                throw new Error(`API Error: ${response.status} ${JSON.stringify(errorData)}`);
-            }
-
-            const data = await response.json();
             
-            // Nano banana models (gemini-2.5-flash-image) return image parts in candidates
-            const parts = data.candidates?.[0]?.content?.parts || [];
-            const imagePart = parts.find((p: any) => p.inlineData);
-            const base64 = imagePart?.inlineData?.data;
+            let base64 = "";
+            const parts = response.candidates?.[0]?.content?.parts || [];
+            for (const part of parts) {
+                if (part.inlineData) {
+                    base64 = part.inlineData.data;
+                    break;
+                }
+            }
 
             if (!base64) throw new Error("Invalid image response format from API or content filtered.");
 
             return `data:image/png;base64,${base64}`;
-        } catch (error) {
+        } catch (error: any) {
             lastError = error;
+            if (error.message?.includes('429')) break; // Stop retrying on quota error
             if (attempt < 5) {
                 await new Promise(resolve => setTimeout(resolve, delay));
                 delay *= 2;
             }
         }
     }
+
+    if (lastError?.message?.includes('429')) {
+        throw new Error("Image generation quota exceeded (429). This model often has very strict limits on the free tier.");
+    }
+
     throw lastError || new Error("Failed to generate image after multiple attempts.");
 }
 
 // Utility to handle TTS API calls and convert PCM to WAV
-async function generateSpeechResponse(text, voiceName = "Aoede") {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-tts-preview:generateContent?key=${apiKey}`;
-    const payload = {
-        contents: [{ parts: [{ text }] }],
-        generationConfig: {
-            responseModalities: ["AUDIO"],
-            speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName } } }
-        }
-    };
-
+async function generateSpeechResponse(text: string, voiceName = "Aoede") {
+    const ai = getAI();
     let delay = 1000;
     let lastError = null;
 
+    // Supported voices: 'Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr'
+    // Map internal "Aoede" or others to a supported voice if needed
+    const supportedVoice = ['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr'].includes(voiceName) ? voiceName : 'Zephyr';
+
     for (let attempt = 1; attempt <= 3; attempt++) {
         try {
-            const response = await fetch(url, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(payload)
+            const response = await ai.models.generateContent({
+                model: "gemini-3.1-flash-tts-preview",
+                contents: [{ parts: [{ text }] }],
+                config: {
+                    responseModalities: [Modality.AUDIO],
+                    speechConfig: {
+                        voiceConfig: {
+                            prebuiltVoiceConfig: { voiceName: supportedVoice }
+                        }
+                    }
+                }
             });
-
-            if (!response.ok) throw new Error(`TTS API Error: ${response.status}`);
             
-            const data = await response.json();
-            const inlineData = data.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+            const base64 = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+            const mimeType = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.mimeType || "audio/pcm;rate=24000";
             
-            if (!inlineData) throw new Error("No audio data received. The language or characters might not be fully supported by the voice model.");
+            if (!base64) throw new Error("No audio data received.");
 
-            const { mimeType, data: base64 } = inlineData;
             const match = mimeType.match(/rate=(\d+)/);
             const sampleRate = match ? parseInt(match[1], 10) : 24000;
 
@@ -168,7 +161,7 @@ async function generateSpeechResponse(text, voiceName = "Aoede") {
 
             const blob = new Blob([view], { type: 'audio/wav' });
             return URL.createObjectURL(blob);
-        } catch (error) {
+        } catch (error: any) {
             lastError = error;
             if (attempt < 3) {
                 await new Promise(resolve => setTimeout(resolve, delay));
